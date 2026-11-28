@@ -1,17 +1,16 @@
 # I created this file to work on everything from scratch with the PCRNN, rather than using my existing files, in order to stay focused on what's happening and keep everything in the same place. Because of this, functionality may later be migrated out of this file and into the file it was originally intended to be in. 
 # https://github.com/Monadillo/pcn-intro/blob/main/pcn_cifar10_notebook.ipynb
+# NOTE: my code is flipped (bottom layer is actually the 'top' layer theoretically, and vice versa). This was easier to implement because of the code I had previously, and it makes no practical difference because I just made inference and learning flow in the opposite directions from usual. However, it is important to note in order to understand this code. 
 
 import torch
 import torch.nn as nn
 import numpy as np
 import copy
 
-
 # TODO: add energy
 
-# architecture
 # layers
-class PCNLayer(nn.Module): 
+class PCNLayer(nn.Module): # represents a single layer of a PCN. able to store weights and perform a forward step during inference
     def __init__(self, in_dim, out_dim, activation_fn=torch.tanh, activation_deriv=lambda a: 1 - torch.tanh(a).pow(2)): # I may turn this into tanh
         super().__init__()
         self.W = nn.Parameter(torch.empty(out_dim, in_dim)) # layer weights
@@ -27,8 +26,8 @@ class PCNLayer(nn.Module):
 
     
 # boxes (PCN)
-class PredictiveCodingNetwork(nn.Module):
-    def __init__(self, dims, output_dim, activation_fn=torch.tanh, activation_deriv=lambda a: 1 - torch.tanh(a).pow(2)): 
+class PredictiveCodingNetwork(nn.Module): # represents a full PCN which combines PCN layers and can perform both inference and learning
+    def __init__(self, dims, output_dim, activation_fn=torch.tanh, activation_deriv=lambda a: 1 - torch.tanh(a).pow(2), eta_readout_learn=0.001): 
         super().__init__()
         self.dims = dims # number of layers it will have
         self.L = len(dims)-1
@@ -38,129 +37,170 @@ class PredictiveCodingNetwork(nn.Module):
             for l in range(self.L)
         ])
         self.readout = nn.Linear(dims[-1], output_dim)
-        self.readout_optimizer = torch.optim.Adam(self.readout.parameters(), lr=0.001) # TODO: make this learning rate not a magic number/an input
-        self.readout_loss = nn.BCEWithLogitsLoss()
+        # so that I don't have to deal with the readout manually
+        self.readout_optimizer = torch.optim.Adam(self.readout.parameters(), lr=eta_readout_learn)
+        self.readout_loss = nn.BCEWithLogitsLoss() # bc its a classification task
         self.readout_activation = nn.Sigmoid()
 
-    def init_latents(self, batch_size): 
+    def init_latents(self, batch_size): # initializes latents to random numbers drawn from a normal distribution
         return [
             torch.randn(batch_size, d, requires_grad=False)
             for d in self.dims[1:]
         ]
     
     # this doesn't have enough functionality to really need to be its own function, but it is anyways in case I need to add more functionality later
-    def predict_latents(self, layer, inputs_latents_below): # l+1 inputs latents
-        # print(f"{inputs_latents_below=}")
-        x_hat, a = layer(inputs_latents_below) # so that matrix multiplication can work
+    def predict_latents(self, layer, layer_inputs_latents): # l+1 inputs latents
+        x_hat, a = layer(layer_inputs_latents)
         return x_hat, a
 
     def compute_errors(self, inputs_latents): 
-        errors, gain_modulated_errors = [], [] # gain modulated errors are errors scaled by activations, so there's a nonlinearity in the error I think? 
-        all_activations = []
+        errors, gain_modulated_errors, all_activations = [], [], [] # gain modulated errors are errors scaled by activations, so there's a nonlinearity in the error I think? 
 
         for l, layer in enumerate(self.layers): 
-            # print(f"{inputs_latents=}")
-            # print(f"{l=}")
-            x_hat, a = self.predict_latents(layer, inputs_latents[l])
-            # print(f"{len(a)=}")
+            x_hat, a = self.predict_latents(layer, inputs_latents[l]) # predicts latents for the layer up
             all_activations.append(a)
-            # print(f"{type(inputs_latents[l])}")
-            # print(f"{inputs_latents[l]=}")
             actual_latent = inputs_latents[l+1]
-            # TODO: figure out dimensioning things here too
-            err = actual_latent - x_hat # actual latent minus predicted latent (eps latent)
-            gm_err = err*layer.activation_deriv(a)
+            err = actual_latent - x_hat # error = actual latent minus predicted latent (eps latent)
+            gm_err = err*layer.activation_deriv(a) # gain modulated error, the error scaled by the derivative; this is what's used for gradient descent
+            
+            # for logging purposes, to see how the model is learning
             errors.append(err)
             gain_modulated_errors.append(gm_err)
         
         return errors, gain_modulated_errors, all_activations
-    
+
+    def calculate_error(self, layer, layer_latents, pred_layer_latents): 
+        x_hat, a = self.predict_latents(layer, layer_latents)
+        err = pred_layer_latents - x_hat
+        gm_err = err*layer.activation_deriv(a)
+        return err, gm_err, a
+
     def calculate_latent_grad(self, error_latent, gain_mod_error_last_latent, weights_last_latent): 
         # error at the layer - the weight at the last layer times the weighted error at the last layer
         grad_xl = error_latent - gain_mod_error_last_latent @ weights_last_latent
         return grad_xl
     
-    def infer(self, inputs_latents, eta_infer, y_batch=None): # x-input = x-batch; no y_batch used during testing, but used during training to inform latent updates
-        working_inputs_latents = copy.deepcopy(inputs_latents) # bc I'm worried that I'll accidentally update the original latent_states list otherwise; used https://stackoverflow.com/questions/17873384/how-to-deep-copy-a-list
-        errors, gain_modulated_errors, all_activations = self.compute_errors(working_inputs_latents)
-
-        # update latents based on errors
-        for l in range(1, self.L + 1): 
-            error_below = errors[l-1] # only thing that doesn't have an error below it is the input, and this starts at layer 1 not layer 0
-            if l == self.L: # top layer; no layer above it
-                grad_xl = error_below # just use error below it
-                
-                # supervised for training only
-                if y_batch is not None: # if y_batch: crashed
-                    raw_logits = self.readout(working_inputs_latents[self.L])
-                    targets = y_batch.float()
-                    sup_grad = ((torch.sigmoid(raw_logits)-targets) @ self.readout.weight) / raw_logits.shape[0]
-                    grad_xl += sup_grad
-
-            else: # use both error above and error below it
-                grad_xl = self.calculate_latent_grad(error_below, gain_modulated_errors[l], self.layers[l].W)
-            # TODO: fix how I'm handling input latents' size, bc its dimensions are all weird bc of batching
-            working_inputs_latents[l] -=  eta_infer * grad_xl
+    def infer(self, latents, eta_infer, y_batch=None, sup_grad_weight=1): # no y_batch used during testing, but used during training to inform latent updates for layer 2
+        working_latents = [latent.clone() for latent in latents] # this is so that I don't accidentally update the original latent_states list otherwise; used https://stackoverflow.com/questions/17873384/how-to-deep-copy-a-list
         
-        errors, gain_modulated_errors, all_activations = self.compute_errors(working_inputs_latents) # calculated with updated values
-        return working_inputs_latents, errors, gain_modulated_errors, all_activations
+        # loop through every layer
+        for l in range(1, self.L + 1): 
+            # 1. calculate errors between that layer, the layer above it, and the layer below it
+            err_below, gm_err_below, a_below = self.calculate_error(self.layers[l-1], working_latents[l-1], working_latents[l])
+            
+            # 2. calculate gradients to minimize those errors
+            if l == self.L: # top layer, no normal error above but gets special supervised error
+                grad_xl = err_below
+                
+                # supervised (training only) - the top layer (layer 2, in my case), includes error calculated from the actual label
+                if y_batch is not None: 
+                    logits = self.readout(working_latents[self.L])
+                    targets = y_batch.float().reshape_as(logits)
+                    sup_grad = (torch.sigmoid(logits)-targets) @ self.readout.weight #TODO: check this formula
+                    grad_xl += sup_grad * sup_grad_weight
+            else: # use both error above and error below it
+                # these errors (predicting what's above) don't exist for the top layer, so they have to be calculated here
+                err, gm_err, a = self.calculate_error(self.layers[l], working_latents[l], working_latents[l+1]) # TODO: make sure this is going in the right direction
+                grad_xl = self.calculate_latent_grad(err_below, gm_err, self.layers[l].W)
+            
+            # 3. apply that gradient to the latents w/ out modifying in place
+            working_latents[l] =  latents[l] - (eta_infer * grad_xl)
+        
+        errors, gain_modulated_errors, all_activations = self.compute_errors(working_latents) # calculated with updated values
+        return working_latents, errors, gain_modulated_errors, all_activations
     
     def inference(self, T_infer, x_batch, eta_infer, y_batch=None): 
-        with torch.no_grad(): 
-            inputs_latents = [x_batch] + self.init_latents(x_batch.shape[0])
-            all_errors, all_gm_errors, all_activations = [], [], []
+        inputs_latents = [x_batch] + self.init_latents(x_batch.shape[0])
+        all_errors, all_gm_errors, all_activations = [], [], []
 
-            for t in range(1, T_infer + 1): 
-                inputs_latents, errors, gain_modulated_errors, activations = self.infer(inputs_latents, eta_infer, y_batch=y_batch)
-                all_errors.append(errors)
-                all_gm_errors.append(gain_modulated_errors)
-                all_activations.append(activations) # creates a nested list
+        for t in range(1, T_infer + 1): 
+            inputs_latents, errors, gain_modulated_errors, activations = self.infer(inputs_latents, eta_infer, y_batch=y_batch)
+            all_errors.append(errors)
+            all_gm_errors.append(gain_modulated_errors)
+            all_activations.append(activations) # creates a nested list
 
         return inputs_latents, all_errors, all_gm_errors, all_activations
-    
-    def learn(self, x_batch, y_batch, inputs_latents, eta_learn, eta_learn_readout): 
+
+    # NOTE: this has been updated to include a supervised weight gradient in addition to other gradients, so that the model is encouraged to retain useful information about the prediction
+    def learn(self, x_batch, y_batch, inputs_latents, eta_learn, sup_weight=50): 
         all_errors, all_gm_errors = [], []
-        with torch.no_grad(): 
-            for l in range(self.L): 
-                errors, gm_errors, activations = self.compute_errors(inputs_latents)
-                # below code from code sample provided in pcn paper (https://arxiv.org/html/2506.06332v1)
-                # TODO: figure out why they're dividing by batch length
-                grad_wl = -(gm_errors[l].T @ inputs_latents[l]) / len(x_batch)  # -gm_errors represents the hadamard product of the error at each layer with the derivative of the activation function applied to the activation
-                self.layers[l].W -= eta_learn * grad_wl
+        # all of the below stay constant throughout bc the latents aren't changing; calculate them once, then use them in the loop
+        errors, gm_errors, activations = self.compute_errors(inputs_latents)
 
-        # updating readout based on y_batch (this is the only time that actual y should be used)
-        top_latent_state = inputs_latents[self.L]
-
-        class_0 = top_latent_state[y_batch.squeeze() == 0]
-        class_1 = top_latent_state[y_batch.squeeze() == 1]
-
-        logits = self.readout(top_latent_state)
-        targets = y_batch.float()
+        # 1. calculate supervised loss
+        top_latent = inputs_latents[self.L]
+        logits = self.readout(top_latent)
+        targets = y_batch.float().reshape_as(logits)
         loss = self.readout_loss(logits, targets)
+
+        # 2. calculate supevised gradient using loss
+        weights = [layer.W for layer in self.layers]
+        sup_grads = torch.autograd.grad(loss, weights, retain_graph=True, allow_unused=True) # retrain graph bc I need the loss again for readout, and allow_unused makes it not break when some are None
+
+        # NOTE: confirmed that supervised gradients are reaching layers, but they have a much, much larger influence on layer 1 (the upper layer) than layer 0 (the lower layer)
+        # 3. update readout based on loss
         self.readout_optimizer.zero_grad()
         loss.backward()
         self.readout_optimizer.step()
+            
+        # 4. weight updates based on latent state errors
+        with torch.no_grad(): 
+            for l in range(self.L): 
+                # below code from code sample provided in pcn paper (https://arxiv.org/html/2506.06332v1)
+                # TODO: figure out why they're dividing by batch length
+                # detached bc its a manual update
+                grad_wl = -(gm_errors[l].T @ inputs_latents[l].detach()) / len(x_batch)  # -gm_errors represents the hadamard product of the error at each layer with the derivative of the activation function applied to the activation
+                if sup_grads[l] is not None: 
+                    grad_wl += sup_grads[l] * sup_weight
+                    print(f"\nLayer {l}")
+                self.layers[l].W -= eta_learn * grad_wl
 
-        y_hat = self.readout_activation(self.readout(top_latent_state))
+                print(f"PC gradient norm: {grad_wl.norm().item():.8f}")
 
-        # print("Prediction mean:", y_hat.mean().item())
-        # print("Prediction std:", y_hat.std().item())
-        # print("Prediction min:", y_hat.min().item())
-        # print("Prediction max:", y_hat.max().item())
-        # print("Target mean:", y_batch.float().mean().item())
+                if sup_grads[l] is not None:
+                    print(
+                        f"Supervised gradient norm: "
+                        f"{sup_grads[l].norm().item():.8f}"
+                    )
+                    print(
+                        f"Weighted supervised gradient norm: "
+                        f"{(sup_grads[l] * sup_weight).norm().item():.8f}"
+                    )
+
+                pc_grad = -(gm_errors[l].T @ inputs_latents[l].detach()) / len(x_batch)
+                sup_grad = sup_grads[l] * sup_weight
+
+                cosine = torch.nn.functional.cosine_similarity(
+                    pc_grad.flatten(),
+                    sup_grad.flatten(),
+                    dim=0
+                )
+
+                print(f"Layer {l} gradient cosine similarity: {cosine.item():.6f}")
         
+        # y_hat = self.readout_activation(self.readout(top_latent_state))
+
+        '''
+        print("Prediction mean:", y_hat.mean().item())
+        print("Prediction std:", y_hat.std().item())
+        print("Prediction min:", y_hat.min().item())
+        print("Prediction max:", y_hat.max().item())
+        print("Target mean:", y_batch.float().mean().item())
+        print("Readout loss:", loss.item())
+        '''
+
         all_errors.append(loss)
 
-        return inputs_latents, all_errors, [] # I'm not sure if/how these will be useful, but I do want something I can use to measure the accuracy of training
+        return inputs_latents, all_errors, all_gm_errors
+
 
 # TODO: make defense for why I chose two PCN layers
 class PredictiveCodingRNN(nn.Module): 
-    def __init__(self, n_time_steps, nn_dims, nn_output_dim, activation_fn=torch.tanh, activation_deriv=lambda a: 1 - torch.tanh(a).pow(2)): # nn_dims will be 2 for me, plus 1 output layer
+    def __init__(self, n_time_steps, nn_dims, nn_output_dim, activation_fn=torch.tanh, activation_deriv=lambda a: 1 - torch.tanh(a).pow(2), eta_readout_learn=0.001): # nn_dims will be 2 for me, plus 1 output layer
         super().__init__()
-        # n_time_steps = the number of PCNs needed
         self.nn_dims = nn_dims
         self.n_time_steps = n_time_steps
-        self.pcn = PredictiveCodingNetwork(nn_dims, nn_output_dim, activation_fn, activation_deriv)
+        self.pcn = PredictiveCodingNetwork(nn_dims, nn_output_dim, activation_fn, activation_deriv, eta_readout_learn)
     
     def _calculate_energies(self, errors, eps_sup, batch_size): 
         supervised_energy = 0.5 * eps_sup.pow(2).sum().item() / batch_size
@@ -175,7 +215,7 @@ class PredictiveCodingRNN(nn.Module):
             for error in iteration
         ])
     
-    def forward_train(self, x_batch, y_batch, T_infer, eta_infer, eta_learn, eta_learn_readout): # eta_infer is learning rate
+    def forward_train(self, x_batch, y_batch, T_infer, eta_infer, eta_learn): # eta_infer is learning rate
         '''
         Goes through each PCN in the RNN and trains it to predict its elements of y_batch given its elements of x_batch
         '''
@@ -189,14 +229,15 @@ class PredictiveCodingRNN(nn.Module):
         for i in range(len(x_batch)): 
             this_pcn_x = x_batch[i] # NOTE: x_batch needs to have the format: d1 is step, d2 is sequence of timesteps, d3 is player decision + computer decision
             this_pcn_y = y_batch[i] # same note applies here
-            this_pcn_x = torch.cat([x_batch[i], torch.zeros(x_batch[i].shape[0], 13, device=x_batch[i].device, dtype=x_batch[i].dtype)], dim=1)# torch.cat([this_pcn_x] + last_activations, dim=1)
-            inputs_latents, all_errors_latents, all_gm_errors_latents, activations = self.pcn.inference(T_infer, this_pcn_x, eta_infer, y_batch=this_pcn_y)
-            inputs_latents, all_errors_learn, all_gm_errors_learn = self.pcn.learn(this_pcn_x, this_pcn_y, inputs_latents, eta_learn, eta_learn_readout)
-            last_activations = inputs_latents[1:]
+            this_pcn_x = torch.cat([x_batch[i]] + [torch.zeros(x_batch[i].shape[0], dim, device=x_batch[i].device, dtype=x_batch[i].dtype) for dim in self.pcn.dims[1:-1]], dim=1)# torch.cat([this_pcn_x] + last_activations, dim=1)
+            inputs_latents, all_errors_infer, all_gm_errs_infer, _ = self.pcn.inference(T_infer, this_pcn_x, eta_infer, y_batch=this_pcn_y)
+            errors, gm_errors, activations = self.pcn.compute_errors(inputs_latents)
+            inputs_latents, all_errors_learn, all_gm_errors_learn = self.pcn.learn(this_pcn_x, this_pcn_y, inputs_latents, eta_learn)
+            last_activations = inputs_latents[1:-1]
 
             # storing average errors for each pcn
-            errors_latents.append(self.average_error(all_errors_latents))
-            gm_errors_latents.append(self.average_error(all_gm_errors_latents))
+            errors_latents.append(self.average_error([errors]))
+            gm_errors_latents.append(self.average_error([gm_errors]))
             errors_learn.append(all_errors_learn[0].item())
             if all_gm_errors_learn:
                 gm_errors_learn.append(self.average_error(all_gm_errors_learn))
@@ -217,9 +258,10 @@ class PredictiveCodingRNN(nn.Module):
         last_activations = self.pcn.init_latents(batch_size)
         for i in range(len(x_batch)): # using sequence length 
             this_pcn_x = x_batch[i] # needs to have the same format as x_batch in forward_train
-            this_pcn_x = torch.cat([x_batch[i], torch.zeros(x_batch[i].shape[0], 13, device=x_batch[i].device, dtype=x_batch[i].dtype)], dim=1)# torch.cat([this_pcn_x] + last_activations, dim=1)
+            # note: dims purposefully don't include top dim (prediction)
+            this_pcn_x = torch.cat([x_batch[i]] + [torch.zeros(x_batch[i].shape[0], dim, device=x_batch[i].device, dtype=x_batch[i].dtype) for dim in self.pcn.dims[1:-1]], dim=1)# torch.cat([this_pcn_x] + last_activations, dim=1)
             inputs_latents, all_errors_latents, all_gm_errors_latents, activations = self.pcn.inference(T_infer, this_pcn_x, eta_infer)
-            last_activations = inputs_latents[1:]
+            last_activations = inputs_latents[1:-1]
             last_latent = inputs_latents[len(inputs_latents)-1]
             y_pred = self.pcn.readout(last_latent)
             y_pred = self.pcn.readout_activation(y_pred)

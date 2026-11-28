@@ -9,7 +9,7 @@ from visualization import display_pcrnn_results
 from baseline_functions import get_majority_baseline_accuracy
 
 batch_size = 5 # needed for splitting data
-pcrnn_dims = [8+5+10, 8, 5, 1] # used for computer and player pcrnn
+pcrnn_dims = [10 + 12, 12, 4] # used for computer and player pcrnn
 # TODO: confirm that dimensions are all correct
 
 # creating x and y batches w/ size batch_size
@@ -64,30 +64,278 @@ print("Test ROC-AUC:", roc_auc_score(y_test, probs))
 
 
 def collect_latents(pcrnn, x_batches, y_batches, T_infer, eta_infer):
-    all_latents = []
+    all_latents_1, all_latents_2 = [], []
     all_targets = []
+    all_inputs = []
 
     pcrnn.eval()
 
     with torch.no_grad():
         for x_batch, y_batch in zip(x_batches, y_batches):
             batch_size = x_batch[0].shape[0]
-            last_activations = pcrnn.pcn.init_latents(batch_size)
 
-            for i in range(pcrnn.n_time_steps):
-                x_input = torch.cat([x_batch[i]] + last_activations, dim=1)
-                inputs_latents, _, _, _ = pcrnn.pcn.inference(
-                    T_infer,
-                    x_input,
-                    eta_infer
+            zero_activations = [
+                torch.zeros(
+                    batch_size, d,
+                    device=x_batch.device,
+                    dtype=x_batch.dtype
+                )
+                for d in pcrnn.pcn.dims[1:-1]
+            ]
+
+            for i in range(len(x_batch)):
+                x_input = torch.cat(
+                    [x_batch[i]] + zero_activations,
+                    dim=1
                 )
 
-                last_activations = inputs_latents[1:]
+                all_inputs.append(x_batch[i][:, :10])
 
-                all_latents.append(inputs_latents[-1])
+                inputs_latents, _, _, _ = pcrnn.pcn.inference(
+                    T_infer, x_input, eta_infer
+                )
+
+                all_latents_1.append(inputs_latents[-1])  # 4D
+                all_latents_2.append(inputs_latents[-2])  # 12D
                 all_targets.append(y_batch[i])
 
-    return torch.cat(all_latents), torch.cat(all_targets)
+    return torch.cat(all_latents_1, dim=0), torch.cat(all_latents_2), torch.cat(all_targets, dim=0), torch.cat(all_inputs)
+
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+def run_reconstruction_experiment(
+    train_latents,
+    train_inputs,
+    val_latents,
+    val_inputs,
+    latent_dim,
+    epochs=500,
+    learning_rate=0.001
+):
+    # -------------------------
+    # Mean baseline
+    # -------------------------
+    mean_prediction = train_inputs.mean(dim=0, keepdim=True)
+    mean_prediction = mean_prediction.expand_as(val_inputs)
+
+    mean_loss = F.mse_loss(
+        mean_prediction,
+        val_inputs
+    ).item()
+
+    # -------------------------
+    # Linear decoder
+    # -------------------------
+    linear_decoder = nn.Linear(latent_dim, 10)
+
+    linear_optimizer = torch.optim.Adam(
+        linear_decoder.parameters(),
+        lr=learning_rate
+    )
+
+    for epoch in range(epochs):
+        linear_decoder.train()
+
+        reconstructed = linear_decoder(train_latents)
+        loss = F.mse_loss(reconstructed, train_inputs)
+
+        linear_optimizer.zero_grad()
+        loss.backward()
+        linear_optimizer.step()
+
+    linear_decoder.eval()
+
+    with torch.no_grad():
+        linear_reconstruction = linear_decoder(val_latents)
+
+        linear_loss = F.mse_loss(
+            linear_reconstruction,
+            val_inputs
+        ).item()
+
+    # -------------------------
+    # Nonlinear decoder
+    # -------------------------
+    nonlinear_decoder = nn.Sequential(
+        nn.Linear(latent_dim, 16),
+        nn.ReLU(),
+        nn.Linear(16, 10)
+    )
+
+    nonlinear_optimizer = torch.optim.Adam(
+        nonlinear_decoder.parameters(),
+        lr=learning_rate
+    )
+
+    for epoch in range(epochs):
+        nonlinear_decoder.train()
+
+        reconstructed = nonlinear_decoder(train_latents)
+        loss = F.mse_loss(reconstructed, train_inputs)
+
+        nonlinear_optimizer.zero_grad()
+        loss.backward()
+        nonlinear_optimizer.step()
+
+    nonlinear_decoder.eval()
+
+    with torch.no_grad():
+        nonlinear_reconstruction = nonlinear_decoder(val_latents)
+
+        nonlinear_loss = F.mse_loss(
+            nonlinear_reconstruction,
+            val_inputs
+        ).item()
+
+    return {
+        "mean": mean_loss,
+        "linear": linear_loss,
+        "nonlinear": nonlinear_loss
+    }
+
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (
+    accuracy_score,
+    balanced_accuracy_score,
+    roc_auc_score
+)
+
+
+def run_latent_classification_experiment(
+    train_latents,
+    train_targets,
+    val_latents,
+    val_targets
+):
+    X_train = train_latents.detach().cpu().numpy()
+    y_train = train_targets.detach().cpu().numpy().ravel()
+
+    X_val = val_latents.detach().cpu().numpy()
+    y_val = val_targets.detach().cpu().numpy().ravel()
+
+    clf = LogisticRegression(
+        max_iter=2000,
+        class_weight="balanced"
+    )
+
+    clf.fit(X_train, y_train)
+
+    val_probs = clf.predict_proba(X_val)[:, 1]
+    val_preds = clf.predict(X_val)
+
+    return {
+        "accuracy": accuracy_score(y_val, val_preds),
+        "balanced_accuracy": balanced_accuracy_score(y_val, val_preds),
+        "roc_auc": roc_auc_score(y_val, val_probs)
+    }
+
+def run_all_latent_experiments(
+    pcrnn,
+    train_x,
+    train_y,
+    val_x,
+    val_y,
+    T_infer,
+    eta_infer
+):
+    print("\nCollecting training latents...")
+
+    train_4d, train_12d, train_targets, train_inputs = collect_latents(
+        pcrnn,
+        train_x,
+        train_y,
+        T_infer,
+        eta_infer
+    )
+
+    print("Collecting validation latents...")
+
+    val_4d, val_12d, val_targets, val_inputs = collect_latents(
+        pcrnn,
+        val_x,
+        val_y,
+        T_infer,
+        eta_infer
+    )
+
+    # Check that the representations and targets line up.
+    assert len(train_4d) == len(train_targets) == len(train_inputs)
+    assert len(val_4d) == len(val_targets) == len(val_inputs)
+
+    print("\nLatent shapes:")
+    print("Training 4D:", train_4d.shape)
+    print("Training 12D:", train_12d.shape)
+    print("Validation 4D:", val_4d.shape)
+    print("Validation 12D:", val_12d.shape)
+
+    # -------------------------
+    # Reconstruction
+    # -------------------------
+    print("\n4D reconstruction experiment")
+
+    reconstruction_4d = run_reconstruction_experiment(
+        train_4d,
+        train_inputs,
+        val_4d,
+        val_inputs,
+        latent_dim=4
+    )
+
+    print(reconstruction_4d)
+
+    print("\n12D reconstruction experiment")
+
+    reconstruction_12d = run_reconstruction_experiment(
+        train_12d,
+        train_inputs,
+        val_12d,
+        val_inputs,
+        latent_dim=12
+    )
+
+    print(reconstruction_12d)
+
+    # -------------------------
+    # Classification
+    # -------------------------
+    print("\n4D classification experiment")
+
+    classification_4d = run_latent_classification_experiment(
+        train_4d,
+        train_targets,
+        val_4d,
+        val_targets
+    )
+
+    print(classification_4d)
+
+    print("\n12D classification experiment")
+
+    classification_12d = run_latent_classification_experiment(
+        train_12d,
+        train_targets,
+        val_12d,
+        val_targets
+    )
+
+    print(classification_12d)
+
+    return {
+        "train_4d": train_4d,
+        "train_12d": train_12d,
+        "train_targets": train_targets,
+        "train_inputs": train_inputs,
+        "val_4d": val_4d,
+        "val_12d": val_12d,
+        "val_targets": val_targets,
+        "val_inputs": val_inputs,
+        "reconstruction_4d": reconstruction_4d,
+        "reconstruction_12d": reconstruction_12d,
+        "classification_4d": classification_4d,
+        "classification_12d": classification_12d
+    }
 
 # my code again
 def make_x_y_windows(x_batch, y_batch, w_len=5): # for PCRNN input, creates windows of the past 5 decisions to pass as input to each pcrnn layer
@@ -162,7 +410,7 @@ baseline_loss = torch.mean(torch.abs(val_targets - train_mean))
 print("Training mean baseline:", train_mean.item())
 print("Baseline validation loss:", baseline_loss.item())
 
-def train(pcrnn, n_epochs, x_batches, y_batches, x_val, y_val, eta_infer, eta_learn, T_infer, eta_learn_readout, with_print=True, report_every=1): 
+def train(pcrnn, n_epochs, x_batches, y_batches, x_val, y_val, eta_infer, eta_learn, T_infer, with_print=True, report_every=1): 
     pcrnn.train()
     error_history, gm_error_history = {'infer': [], 'learn': []}, {'infer': [], 'learn': []}
     all_val_errors, all_accuracies = [], []
@@ -173,7 +421,7 @@ def train(pcrnn, n_epochs, x_batches, y_batches, x_val, y_val, eta_infer, eta_le
         # training
         for x_batch, y_batch in zip(x_batches, y_batches): 
             # print(f"{x_batch=}, {y_batch=}")
-            e_latents, gme_latents, e_learn, gme_learn = pcrnn.forward_train(x_batch, y_batch, T_infer, eta_infer, eta_learn, eta_learn_readout)
+            e_latents, gme_latents, e_learn, gme_learn = pcrnn.forward_train(x_batch, y_batch, T_infer, eta_infer, eta_learn)
             # print("Readout weight change:",
             #     torch.norm(readout_after - readout_before).item())
             # print(f"Bias change: {torch.norm(bias_after-bias_before).item()}")
@@ -193,7 +441,7 @@ def train(pcrnn, n_epochs, x_batches, y_batches, x_val, y_val, eta_infer, eta_le
         all_val_targets = []
 
         for x_val_batch, y_val_batch in zip(x_val, y_val): 
-            y_hat_batch = pcrnn.forward_test(x_val_batch, T_infer, eta_infer)
+            y_hat_batch = pcrnn.forward_test(x_val_batch, T_infer, eta_infer) # for T-infer...we'll see what happens
             y_hat_batch = torch.stack(y_hat_batch)
 
             all_val_preds.append(y_hat_batch)
@@ -224,7 +472,7 @@ def train(pcrnn, n_epochs, x_batches, y_batches, x_val, y_val, eta_infer, eta_le
 
     return error_history, gm_error_history, all_val_errors, all_accuracies
 
-def train_pcrnn(pcrnn, n_epochs, T_infer, eta_infer, eta_learn, batch_size, with_print, eta_learn_readout, computer=False, random_seed=None, report_every=1): 
+def train_pcrnn(pcrnn, n_epochs, T_infer, eta_infer, eta_learn, batch_size, with_print, computer=False, random_seed=None, report_every=1): 
     if not computer: 
         all_trains, all_vals, all_tests = split_into_train_val_test((computer_decision_tensors, player_decision_tensors), random_seed=random_seed)
     else: # flipping which is which
@@ -270,9 +518,9 @@ def train_pcrnn(pcrnn, n_epochs, T_infer, eta_infer, eta_learn, batch_size, with
     baseline_test_loss = torch.mean(torch.abs(test_targets - train_mean))
     baseline_test_accuracy = get_majority_baseline_accuracy(train_targets, test_targets)
 
-    out = train(pcrnn, n_epochs, train_x, train_y, val_x, val_y, eta_infer, eta_learn, T_infer, eta_learn_readout, with_print, report_every=report_every)
+    out = train(pcrnn, n_epochs, train_x, train_y, val_x, val_y, eta_infer, eta_learn, T_infer, with_print, report_every=report_every)
 
-    return out, float(baseline_loss.item()), baseline_accuracy, baseline_test_loss, baseline_test_accuracy, all_tests # so that I have both player and computer decisions; will be useful when testing
+    return out, float(baseline_loss.item()), baseline_accuracy, baseline_test_loss, baseline_test_accuracy, all_tests, train_x, train_y, val_x, val_y # so that I have both player and computer decisions; will be useful when testing
     # print("Training mean baseline:", train_mean.item())
     # print("Baseline validation loss:", baseline_loss.item())
 
@@ -358,53 +606,43 @@ if p_c_b in ['p', 'b']:
 
     for i in range(num_times_p): 
         print(f"\nStarting Player Model Training {i+1}/{num_times_p}")
-        player_pcrnn = PredictiveCodingRNN(29, pcrnn_dims, 1) # 17 bc 2 decisions and then 15 latents
-        p_out, p_mean_baseline, p_baseline_acc, p_t_b_l, p_t_b_a, p_tests = train_pcrnn(player_pcrnn, p_n_epochs, p_T_infer, p_eta_infer, p_eta_learn, batch_size, eta_learn_readout=p_eta_learn_readout, with_print=True, report_every=report_every)
+        player_pcrnn = PredictiveCodingRNN(29, pcrnn_dims, 1, eta_readout_learn=p_eta_learn_readout) # 17 bc 2 decisions and then 15 latents
+        p_out, p_mean_baseline, p_baseline_acc, p_t_b_l, p_t_b_a, p_tests, p_train_x, p_train_y, p_val_x, p_val_y = train_pcrnn(player_pcrnn, p_n_epochs, p_T_infer, p_eta_infer, p_eta_learn, batch_size, with_print=True, report_every=report_every)
         p_outs.append(p_out)
         p_mean_baselines.append(p_mean_baseline)
         p_baseline_accs.append(p_baseline_acc)
 
-        '''latents, targets = collect_latents(
+        latent_results = run_all_latent_experiments(
             player_pcrnn,
-            train_x,
-            train_y,
+            p_train_x,
+            p_train_y,
+            p_val_x,
+            p_val_y,
             p_T_infer,
             p_eta_infer
         )
 
-        class_0 = latents[targets.squeeze() == 0]
-        class_1 = latents[targets.squeeze() == 1]
+        print(
+            "4D validation reconstruction:",
+            latent_results["reconstruction_4d"]
+        )
 
-        print("Class 0 count:", len(class_0))
-        print("Class 1 count:", len(class_1))
+        print(
+            "12D validation reconstruction:",
+            latent_results["reconstruction_12d"]
+        )
 
-        print("Class 0 latent mean:", class_0.mean(dim=0))
-        print("Class 1 latent mean:", class_1.mean(dim=0))
+        print(
+            "4D validation classification:",
+            latent_results["classification_4d"]
+        )
 
-        print("Difference between class means:",
-            (class_0.mean(dim=0) - class_1.mean(dim=0)).abs())
+        print(
+            "12D validation classification:",
+            latent_results["classification_12d"]
+        )
+
         
-        from sklearn.linear_model import LogisticRegression
-        from sklearn.metrics import accuracy_score, balanced_accuracy_score, roc_auc_score
-
-        X_latents = latents.numpy()
-        y_targets = targets.numpy().flatten()
-
-        latent_clf = LogisticRegression()
-        latent_clf.fit(X_latents, y_targets)
-
-        latent_probs = latent_clf.predict_proba(X_latents)[:, 1]
-        latent_preds = latent_clf.predict(X_latents)
-
-        print("Latent logistic regression accuracy:",
-            accuracy_score(y_targets, latent_preds))
-
-        print("Latent logistic regression balanced accuracy:",
-            balanced_accuracy_score(y_targets, latent_preds))
-
-        print("Latent logistic regression ROC-AUC:",
-            roc_auc_score(y_targets, latent_probs))
-        '''
 
     # average lowest loss and avg lowest accuracy, along w/ standard deviation for both
     p_final_losses = []
@@ -466,7 +704,7 @@ if p_c_b in ['c', 'b']:
     for i in range(num_times_c): 
         print(f"\nStarting Computer Model Training {i+1}/{num_times_c}")
         computer_pcrnn = PredictiveCodingRNN(29, pcrnn_dims, 1)
-        c_out, c_mean_baseline, c_baseline_acc, c_t_b_l, c_t_b_a, c_tests = train_pcrnn(computer_pcrnn, c_n_epochs, c_T_infer, c_eta_infer, c_eta_learn, batch_size, eta_learn_readout=c_eta_learn_readout, with_print=True, report_every=report_every)
+        c_out, c_mean_baseline, c_baseline_acc, c_t_b_l, c_t_b_a, c_tests, c_train_x, c_train_y, c_val_x, c_val_y = train_pcrnn(computer_pcrnn, c_n_epochs, c_T_infer, c_eta_infer, c_eta_learn, batch_size, eta_learn_readout=c_eta_learn_readout, with_print=True, report_every=report_every)
         c_outs.append(c_out)
         c_mean_baselines.append(c_mean_baseline)
         c_baseline_accs.append(c_baseline_acc)
