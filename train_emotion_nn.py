@@ -28,29 +28,33 @@ sex: self-reported gender
 fluency: self-reported fluency in english
 '''
 
-# Need to match rows with each other so that I can see effects of past emotions on future decisions
-panas_cols = df[["optionAfraid", 'optionAggravated', 'optionAngry','optionAppreciative','optionAshamed','optionBelievable','optionCheerful', 'optionCompassionate','optionContemptuous','optionContent','optionDisgusted','optionEmbarrassed','optionGuilty','optionHappy','optionHopeful','optionProud','optionRegretful','optionSad','optionSurprised','optionTriumphant']]
-option_col = df['option']
-player_id_col = df['ID']
-round_col = df['round']
+def extract_emotions_decisions_ids(df): 
+    # Need to match rows with each other so that I can see effects of past emotions on future decisions
+    panas_cols = df[["optionAfraid", 'optionAggravated', 'optionAngry','optionAppreciative','optionAshamed','optionBelievable','optionCheerful', 'optionCompassionate','optionContemptuous','optionContent','optionDisgusted','optionEmbarrassed','optionGuilty','optionHappy','optionHopeful','optionProud','optionRegretful','optionSad','optionSurprised','optionTriumphant']]
+    option_col = df['option']
+    player_id_col = df['ID']
+    round_col = df['round']
 
-input_data = []
-result = []
-participant_ids = []
+    input_data = []
+    result = []
+    participant_ids = []
 
-# can always toss 1st round decision and last round emotion
-for index, row in df.iterrows(): 
-    # if round # is strictly increasing from the last row, then its the same person
-    if index != 0 and df.loc[index, 'ID'] == df.loc[index-1, 'ID']: 
-        # print(f"{index} is the same person as {index-1}")
-        # first round emotion: 
-        emotions = panas_cols.iloc[index-1, :]
-        # second round decision: 
-        decision = 2 if option_col[index] == 'split' else 1 # 1 = betray, 2 = cooperate
+    # can always toss 1st round decision and last round emotion
+    for index, row in df.iterrows(): 
+        # if round # is strictly increasing from the last row, then its the same person
+        if index != 0 and df.loc[index, 'ID'] == df.loc[index-1, 'ID']: 
+            # print(f"{index} is the same person as {index-1}")
+            # first round emotion: 
+            emotions = panas_cols.iloc[index-1, :]
+            # second round decision: 
+            decision = 2 if option_col[index] == 'split' else 1 # 1 = betray, 2 = cooperate
 
-        input_data.append(torch.tensor(emotions.to_numpy()))
-        result.append(torch.tensor(decision))
-        participant_ids.append(df.loc[index, 'ID'])
+            input_data.append(torch.tensor(emotions.to_numpy()))
+            result.append(torch.tensor(decision))
+            participant_ids.append(df.loc[index, 'ID'])
+    return input_data, result, participant_ids
+
+input_data, result, participant_ids = extract_emotions_decisions_ids(df)
 
 def train_emotion_nn_ksplit(ksplits, epochs, batch_size, lr, report_every, with_print): 
     # https://scikit-learn.org/stable/modules/cross_validation.html
@@ -127,7 +131,7 @@ def train_emotion_nn(epochs, batch_size, lr, report_every, with_print, random_se
     test_avg_baseline = get_avg_baseline(result_train, result_test)
     test_majority_baseline = get_majority_baseline(result_train, result_test)
 
-    return e_nn, out, [val_avg_baseline, val_majority_baseline, test_avg_baseline, test_majority_baseline], input_test, result_test
+    return e_nn, out, [val_avg_baseline, val_majority_baseline, test_avg_baseline, test_majority_baseline], input_test, result_test, input_train, result_train, input_val, result_val
 
 
 loop = input("Full loop (l) or defined config (d): ")
@@ -170,7 +174,7 @@ if loop == 'd':
         all_maj_bs = []
 
         for _ in range(num_times): 
-            model, out, baselines, test_i, test_r = train_emotion_nn(epochs, batch_size, learning_rate, report_every, True)
+            model, out, baselines, test_i, test_r, _, _, _, _ = train_emotion_nn(epochs, batch_size, learning_rate, report_every, True)
             all_outs.append(out)
             all_avg_bs.append(baselines[0])
             all_maj_bs.append(baselines[1])
@@ -230,7 +234,7 @@ else:
 
                     for rs in random_seeds: 
                         nn = NeuralNet(20)
-                        model, out, avg_b, maj_b, _, _ = train_emotion_nn(epochs=epoch, batch_size=batch_size, lr=lr, report_every=report_every, with_print=False, random_seed=rs)
+                        model, out, avg_b, maj_b, _, _, _, _, _ = train_emotion_nn(epochs=epoch, batch_size=batch_size, lr=lr, report_every=report_every, with_print=False, random_seed=rs)
                         if avg_loss == None: 
                             avg_loss = [0] * len(out['losses'])
                             avg_test_loss = [0] * len(out['test_losses'])

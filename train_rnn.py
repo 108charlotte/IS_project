@@ -5,7 +5,7 @@ from train_test import train_rnn
 from models import RNN
 from sklearn.model_selection import train_test_split
 
-df = pd.read_csv("data_with_computer_decisions.csv")
+df = pd.read_csv("datasets/data_with_computer_decisions.csv")
 
 # retrieving player decision columns
 player_decision_cols = cols_btw('G101', 'G130')

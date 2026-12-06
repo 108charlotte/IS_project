@@ -1,6 +1,7 @@
+# this file includes functions written by ChatGPT to calculate majority class and average class baselines to compare model losses to actual losses and model accuracies to average accuracies
+
 import torch
 
-# function written by ChatGPT - what you would get if you only predicted the majority label (useful for emotion nn, not for personality nn bc output for pnn is continuous)
 def get_majority_baseline(train_targets, val_targets):
     train_targets = torch.as_tensor(train_targets, dtype=torch.float32)
     val_targets = torch.as_tensor(val_targets, dtype=torch.float32)
@@ -16,7 +17,6 @@ def get_majority_baseline(train_targets, val_targets):
 
     return float(mse.item())
 
-# function written by ChatGPT to calculate baseline accuracy rather than just loss
 def get_majority_baseline_accuracy(train_targets, val_targets): 
     train_targets = torch.as_tensor(
         train_targets, dtype=torch.float32
@@ -37,7 +37,6 @@ def get_majority_baseline_accuracy(train_targets, val_targets):
 
     return float(accuracy.item())
 
-# also written by ChatGPT - basically, if you use the average of the training targets to predict validation labels, this is what you would get
 def get_avg_baseline(train_targets, val_targets):
     train_targets = torch.as_tensor(train_targets, dtype=torch.float32)-1
     val_targets = torch.as_tensor(val_targets, dtype=torch.float32)-1

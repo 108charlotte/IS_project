@@ -28,11 +28,8 @@ def cols_btw(start, end): # "columns between"
     start_nums = re.findall(r'-?\d+', start)
     start_n = [int(x) for x in start_nums][-1]
     start_chars = ''
-    formatted_start_n = str(start_n).zfill(2)
+    formatted_start_n = str(start_n).zfill(2) # fills spots w/ nothing w/ 0s; necessary for this to work, because columns are identified a certain way
     start_chars = find_chars(start, formatted_start_n)
-
-    # print(f"{start_n=}")
-    # print(f"{start_chars=}")
 
     end_nums = re.findall(r'-?\d+', end)
     end_n = [int(x) for x in end_nums][-1]
@@ -47,9 +44,8 @@ def cols_btw(start, end): # "columns between"
 
     return to_return
 
-
 '''
-I used ChatGPT to analyze the player's score and computer's score columns to determine meaning of score numbers so that they can be converted to decision numbers, because computer decision numbers aren't provided. 
+I used generative AI to analyze the player's score and computer's score columns to determine meaning of score numbers so that they can be converted to decision numbers, because computer decision numbers aren't provided. 
 Conclusion: 
 player decision player score    computer score  computer decision
 1               3               3               1
@@ -86,7 +82,7 @@ def c_score_2_decision(score, player_decision, player_score):
     p_s = str(result['player_score'])
     c_d = str(result['computer_decision'])
     p_d_string = f"player_decision ({player_decision}) "
-    p_d_string += f"matches expected ✅" if player_decision == p_d else f"does not match expected ({p_d}) ❌"
+    p_d_string += f"matches expected ✅" if player_decision == p_d else f"does not match expected ({p_d}) ❌" # emojis for easy visualization (hard to read all of this text at once)
     # print(p_d_string)
 
     p_s_string = f"player_score ({player_score}) "
@@ -97,7 +93,7 @@ def c_score_2_decision(score, player_decision, player_score):
     return c_d
 
 def main(): 
-    df = pd.read_csv('data_pdf_faces_2017-03-19_16-36(2).csv')
+    df = pd.read_csv('datasets/data_pdf_faces_2017-03-19_16-36(2).csv')
     # remove the first row (an extra info row)
     df = df.drop(0)
 
@@ -146,7 +142,8 @@ def main():
 
     print(df2)
 
-    df2.to_csv('data_with_computer_decisions.csv', index=False)
+    df2.to_csv('datasets/data_with_computer_decisions.csv', index=False)
 
+# functions in this file are called in multiple other files; I don't want the actual data cleaning to run unless this file was run
 if __name__ == "__main__": 
     main()
