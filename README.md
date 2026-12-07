@@ -1,10 +1,10 @@
 # Predicting Prisoner's Dilemma Behavior with Machine Learning
 ## Instructions for running locally: 
-Run the following commands in your terminal to set up a virtual environment using the provided requirements.txt. 
-python -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-
+Run the following commands in your terminal to set up a virtual environment using the provided requirements.txt.\
+python -m venv .venv\
+source .venv/bin/activate\
+pip install -r requirements.txt\
+\
 And you're ready to go! 
 
 ## Repository map: 
