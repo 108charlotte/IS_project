@@ -107,7 +107,7 @@ def train_emotion_nn(epochs, batch_size, lr, report_every, with_print, random_se
     splitter_1 = GroupShuffleSplit(n_splits=1, test_size=0.3, random_state=random_seed) # TODO: potentially add a random state here
     splitter_2 = GroupShuffleSplit(n_splits=1, test_size=0.5, random_state=random_seed)
 
-    # only one fold (for now): just use next(): https://stackoverflow.com/questions/68152473/python-split-to-train-test-val-using-groupshufflesplit
+    # only one fold: just use next(): https://stackoverflow.com/questions/68152473/python-split-to-train-test-val-using-groupshufflesplit
     train_index, val_test_index = next(splitter_1.split(input_data, result, participant_ids))
     input_train = [input_data[i] for i in train_index]
     result_train = [result[i] for i in train_index]

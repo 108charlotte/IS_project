@@ -1,4 +1,3 @@
-from models import PredictiveCodingRNN, NeuralNet
 import torch
 from torch import nn
 import random
